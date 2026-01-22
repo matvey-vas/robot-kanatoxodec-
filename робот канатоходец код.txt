@@ -1,0 +1,804 @@
+#include <Arduino.h>
+#include <WiFi.h>
+#include <driver/ledc.h>
+#include <WebServer.h>
+#include <HTTPClient.h>
+#include <ArduinoJson.h>
+#include <RCSwitch.h>  // Библиотека для RF433
+
+// ==================== ПИНЫ ПОДКЛЮЧЕНИЯ ====================
+// Драйвер двигателя
+#define MOTOR_PWM_PIN 12     // ШИМ для скорости
+#define MOTOR_IN1_PIN 13     // Направление 1
+#define MOTOR_IN2_PIN 14     // Направление 2
+#define MOTOR_STBY_PIN 15    // Standby драйвера
+
+// Система безопасности
+#define RELAY_PIN 16         // Силовое реле
+#define VIBRATION_PIN 17     // Вибрация пульта
+
+// Датчики
+#define SENSOR_A 19          // Конечный выключатель A
+#define SENSOR_B 20          // Конечный выключатель B
+#define SHOCK_SENSOR_PIN 21  // Датчик удара KY-031
+#define ULTRASONIC_TRIG 23   // HC-SR04 Trig
+#define ULTRASONIC_ECHO 25   // HC-SR04 Echo
+#define ENCODER_INTERRUPT 26 // Энкодер для расстояния
+#define HALL_SENSOR_PIN 36   // Датчик холла HW-495 (VP)
+#define RF433_RX_PIN 4       // Приемник RF433
+
+// RGB модуль
+#define RGB_RED 32
+#define RGB_GREEN 33
+#define RGB_BLUE 27
+
+// Аналоговые входы для мониторинга
+#define CURRENT_SENSOR_PIN 34  // Датчик тока двигателя
+#define VOLTAGE_SENSOR_PIN 35  // Датчик напряжения батареи
+#define CHARGE_DETECT_PIN 39   // Детектор зарядки (VN)
+
+// ==================== НАСТРОЙКИ СИСТЕМЫ ====================
+// Драйвер двигателя
+const int MOTOR_PWM_FREQ = 5000;
+const int MOTOR_PWM_RESOLUTION = 8;
+int motorSpeed = 180;  // Текущая скорость (0-255)
+const int MOTOR_CHANNEL = 0;
+
+// RF433
+RCSwitch rfReceiver = RCSwitch();
+unsigned long lastRFCode = 0;
+unsigned long rfCodeTime = 0;
+const unsigned long RF_DEBOUNCE = 500;  // Защита от дребезга 500мс
+
+// Датчик холла HW-495
+volatile bool hallTriggered = false;
+unsigned long lastHallTime = 0;
+const unsigned long HALL_DEBOUNCE = 1000;  // 1 секунда между срабатываниями
+int hallCount = 0;  // Счетчик срабатываний датчика холла
+
+// WiFi
+const char* ssid = "RobotWiFi";
+const char* password = "12345678";
+WebServer server(80);
+
+// ==================== СОСТОЯНИЯ РОБОТА ====================
+enum RobotState {
+  STARTUP,
+  CHARGING,
+  READY,
+  MOVING_TO_B,
+  WAITING_AT_B,
+  MOVING_TO_A,
+  EMERGENCY_STOP,
+  BROKEN,
+  MANUAL_CONTROL  // Ручное управление с пульта RF433
+};
+
+RobotState currentState = STARTUP;
+bool isCharging = false;
+bool isBroken = false;
+unsigned long lastBlinkTime = 0;
+bool ledState = false;
+
+// ==================== ПЕРЕМЕННЫЕ ДЛЯ ИЗМЕРЕНИЙ ====================
+volatile long encoderPulseCount = 0;
+long lastEncoderPulseCount = 0;
+float distanceTraveled = 0.0;
+const float wheelDiameter = 0.1;
+const int pulsesPerRevolution = 20;
+unsigned long lastDistanceUpdate = 0;
+const unsigned long distanceUpdateInterval = 1000;
+
+// HC-SR04
+unsigned long lastUltrasonicPing = 0;
+const unsigned long ultrasonicInterval = 100;
+float currentDistance = 0.0;
+
+// Статистика и история
+bool shockDetected = false;
+unsigned long lastShockTime = 0;
+String shockHistory[10];
+String hallHistory[10];  // История срабатываний датчика холла
+int shockIndex = 0;
+int hallIndex = 0;
+
+// ==================== ПРЕРЫВАНИЯ ====================
+void IRAM_ATTR encoderInterrupt() {
+  encoderPulseCount++;
+}
+
+// Прерывание для датчика холла (аппаратное прерывание)
+void IRAM_ATTR hallSensorInterrupt() {
+  unsigned long currentTime = millis();
+  if (currentTime - lastHallTime > HALL_DEBOUNCE) {
+    hallTriggered = true;
+    lastHallTime = currentTime;
+  }
+}
+
+// ==================== НАСТРОЙКА ШИМ ====================
+void setupMotorPWM() {
+  ledcSetup(MOTOR_CHANNEL, MOTOR_PWM_FREQ, MOTOR_PWM_RESOLUTION);
+  ledcAttachPin(MOTOR_PWM_PIN, MOTOR_CHANNEL);
+  digitalWrite(MOTOR_STBY_PIN, HIGH);  // Включить драйвер
+}
+
+void setupRGBPWM() {
+  ledcSetup(1, 5000, 8);  // Красный
+  ledcSetup(2, 5000, 8);  // Зеленый
+  ledcSetup(3, 5000, 8);  // Синий
+  
+  ledcAttachPin(RGB_RED, 1);
+  ledcAttachPin(RGB_GREEN, 2);
+  ledcAttachPin(RGB_BLUE, 3);
+}
+
+// ==================== УПРАВЛЕНИЕ ДВИГАТЕЛЕМ ====================
+void motorForward(int speed = -1) {
+  if (speed == -1) speed = motorSpeed;
+  digitalWrite(MOTOR_STBY_PIN, HIGH);
+  digitalWrite(MOTOR_IN1_PIN, HIGH);
+  digitalWrite(MOTOR_IN2_PIN, LOW);
+  ledcWrite(MOTOR_CHANNEL, speed);
+}
+
+void motorBackward(int speed = -1) {
+  if (speed == -1) speed = motorSpeed;
+  digitalWrite(MOTOR_STBY_PIN, HIGH);
+  digitalWrite(MOTOR_IN1_PIN, LOW);
+  digitalWrite(MOTOR_IN2_PIN, HIGH);
+  ledcWrite(MOTOR_CHANNEL, speed);
+}
+
+void motorStop() {
+  ledcWrite(MOTOR_CHANNEL, 0);
+  delay(10);
+  digitalWrite(MOTOR_IN1_PIN, LOW);
+  digitalWrite(MOTOR_IN2_PIN, LOW);
+}
+
+void motorEmergencyStop() {
+  digitalWrite(MOTOR_IN1_PIN, LOW);
+  digitalWrite(MOTOR_IN2_PIN, LOW);
+  digitalWrite(MOTOR_STBY_PIN, LOW);
+  ledcWrite(MOTOR_CHANNEL, 0);
+}
+
+void setMotorSpeed(int speed) {
+  motorSpeed = constrain(speed, 0, 255);
+  // Обновить скорость, если двигатель работает
+  if (digitalRead(MOTOR_STBY_PIN) == HIGH) {
+    ledcWrite(MOTOR_CHANNEL, motorSpeed);
+  }
+}
+
+// ==================== УПРАВЛЕНИЕ RGB ====================
+void setRGBColor(int red, int green, int blue) {
+  ledcWrite(1, red);
+  ledcWrite(2, green);
+  ledcWrite(3, blue);
+}
+
+void blinkColor(int red, int green, int blue, int interval = 500) {
+  unsigned long currentTime = millis();
+  if (currentTime - lastBlinkTime >= interval) {
+    ledState = !ledState;
+    if (ledState) {
+      setRGBColor(red, green, blue);
+    } else {
+      setRGBColor(0, 0, 0);
+    }
+    lastBlinkTime = currentTime;
+  }
+}
+
+// ==================== HC-SR04 ====================
+float measureDistance() {
+  digitalWrite(ULTRASONIC_TRIG, LOW);
+  delayMicroseconds(2);
+  digitalWrite(ULTRASONIC_TRIG, HIGH);
+  delayMicroseconds(10);
+  digitalWrite(ULTRASONIC_TRIG, LOW);
+  
+  long duration = pulseIn(ULTRASONIC_ECHO, HIGH, 30000);
+  float distance = duration * 0.034 / 2;
+  
+  return distance > 0 ? distance : 0;
+}
+
+// ==================== ДАТЧИК ХОЛЛА HW-495 ====================
+void handleHallSensor() {
+  if (hallTriggered) {
+    hallTriggered = false;
+    hallCount++;
+    
+    // Запись в историю
+    String hallTime = String(millis() / 1000) + "s";
+    hallHistory[hallIndex] = "Магнит обнаружен в " + hallTime + 
+                            " - пройдено: " + String(distanceTraveled, 2) + "м";
+    hallIndex = (hallIndex + 1) % 10;
+    
+    // Отправка уведомления по WiFi
+    sendHallNotification();
+    
+    Serial.println("Датчик холла сработал! Пройдено: " + String(distanceTraveled, 2) + "м");
+    
+    // Если в режиме движения, можно выполнить действие
+    if (currentState == MOVING_TO_B || currentState == MOVING_TO_A) {
+      // Например, мигнуть светом или снизить скорость
+      setRGBColor(255, 255, 255);  // Белый свет
+      delay(200);
+      if (currentState == MOVING_TO_B) {
+        setRGBColor(255, 255, 0);  // Вернуть желтый
+      } else if (currentState == MOVING_TO_A) {
+        setRGBColor(255, 255, 0);
+      }
+    }
+  }
+}
+
+// ==================== RF433 МОДУЛЬ ====================
+void setupRF433() {
+  rfReceiver.enableReceive(digitalPinToInterrupt(RF433_RX_PIN));
+  Serial.println("RF433 приемник настроен");
+}
+
+void handleRF433() {
+  if (rfReceiver.available()) {
+    unsigned long receivedCode = rfReceiver.getReceivedValue();
+    unsigned long currentTime = millis();
+    
+    // Защита от дребезга
+    if (receivedCode != lastRFCode || (currentTime - rfCodeTime) > RF_DEBOUNCE) {
+      lastRFCode = receivedCode;
+      rfCodeTime = currentTime;
+      
+      Serial.print("RF433 код: ");
+      Serial.print(receivedCode);
+      Serial.print(" (");
+      Serial.print(rfReceiver.getReceivedBitlength());
+      Serial.println(" бит)");
+      
+      // Обработка кодов пульта
+      switch(receivedCode) {
+        case 12345:  // Код кнопки "Вперед"
+          if (currentState == READY || currentState == MANUAL_CONTROL) {
+            currentState = MANUAL_CONTROL;
+            motorForward();
+            Serial.println("RF: Движение вперед");
+          }
+          break;
+          
+        case 12346:  // Код кнопки "Назад"
+          if (currentState == READY || currentState == MANUAL_CONTROL) {
+            currentState = MANUAL_CONTROL;
+            motorBackward();
+            Serial.println("RF: Движение назад");
+          }
+          break;
+          
+        case 12347:  // Код кнопки "Стоп"
+          motorStop();
+          if (currentState == MANUAL_CONTROL) {
+            currentState = READY;
+          }
+          Serial.println("RF: Остановка");
+          break;
+          
+        case 12348:  // Код кнопки "Аварийная остановка"
+          emergencyStop();
+          Serial.println("RF: Аварийная остановка");
+          break;
+          
+        case 12349:  // Код кнопки "Скорость +"
+          setMotorSpeed(motorSpeed + 20);
+          Serial.print("RF: Скорость увеличена до ");
+          Serial.println(motorSpeed);
+          break;
+          
+        case 12350:  // Код кнопки "Скорость -"
+          setMotorSpeed(motorSpeed - 20);
+          Serial.print("RF: Скорость уменьшена до ");
+          Serial.println(motorSpeed);
+          break;
+          
+        case 12351:  // Код кнопки "Авто режим"
+          if (currentState == READY) {
+            currentState = MOVING_TO_B;
+            Serial.println("RF: Запуск автономного режима");
+          }
+          break;
+      }
+      
+      // Отправка кода на веб-интерфейс
+      sendRFCodeNotification(receivedCode);
+    }
+    
+    rfReceiver.resetAvailable();
+  }
+}
+
+// ==================== ОБНОВЛЕНИЕ РАССТОЯНИЯ ====================
+void updateTraveledDistance() {
+  long pulseDiff = encoderPulseCount - lastEncoderPulseCount;
+  if (pulseDiff > 0) {
+    float wheelCircumference = PI * wheelDiameter;
+    float distancePerPulse = wheelCircumference / pulsesPerRevolution;
+    distanceTraveled += pulseDiff * distancePerPulse;
+    lastEncoderPulseCount = encoderPulseCount;
+  }
+}
+
+// ==================== ОБРАБОТКА ДАТЧИКА УДАРА ====================
+void handleShockDetection() {
+  if (digitalRead(SHOCK_SENSOR_PIN) == LOW) {
+    if (!shockDetected && currentState != EMERGENCY_STOP && currentState != BROKEN) {
+      shockDetected = true;
+      lastShockTime = millis();
+      
+      String shockTime = String(millis() / 1000) + "s";
+      shockHistory[shockIndex] = "Удар в " + shockTime + 
+                                " - расстояние: " + String(currentDistance) + " см";
+      shockIndex = (shockIndex + 1) % 10;
+      
+      Serial.println("Произошёл удар! Расстояние: " + String(currentDistance) + " см");
+      sendShockNotification();
+      
+      emergencyStop();
+    }
+  } else {
+    shockDetected = false;
+  }
+}
+
+// ==================== АВАРИЙНАЯ ОСТАНОВКА ====================
+void emergencyStop() {
+  motorEmergencyStop();
+  digitalWrite(RELAY_PIN, HIGH);
+  digitalWrite(VIBRATION_PIN, HIGH);
+  
+  currentState = EMERGENCY_STOP;
+  isBroken = true;
+  
+  blinkColor(255, 0, 0, 200);
+}
+
+// ==================== ДВИЖЕНИЕ К ТОЧКАМ ====================
+void moveToB() {
+  if (digitalRead(SENSOR_B) == LOW) {
+    motorStop();
+    currentState = WAITING_AT_B;
+    return;
+  }
+  
+  motorForward();
+}
+
+void moveToA() {
+  if (digitalRead(SENSOR_A) == LOW) {
+    motorStop();
+    currentState = READY;
+    return;
+  }
+  
+  motorBackward();
+}
+
+// ==================== ПРОВЕРКА СОСТОЯНИЯ СИСТЕМЫ ====================
+void checkSystemHealth() {
+  int motorCurrent = analogRead(CURRENT_SENSOR_PIN);
+  int batteryVoltage = analogRead(VOLTAGE_SENSOR_PIN);
+  
+  if (motorCurrent > 2000) {
+    Serial.println("Перегрузка по току!");
+    emergencyStop();
+  }
+  
+  if (batteryVoltage < 1000) {
+    Serial.println("Низкое напряжение батареи!");
+    currentState = BROKEN;
+    motorStop();
+  }
+}
+
+// ==================== WIFI ФУНКЦИИ ====================
+void sendShockNotification() {
+  if (WiFi.status() == WL_CONNECTED) {
+    HTTPClient http;
+    http.begin("http://192.168.4.1/api/shock");
+    http.addHeader("Content-Type", "application/json");
+    
+    StaticJsonDocument<300> doc;
+    doc["event"] = "shock";
+    doc["distance"] = currentDistance;
+    doc["time"] = millis();
+    doc["traveled"] = distanceTraveled;
+    doc["hall_count"] = hallCount;
+    doc["state"] = "EMERGENCY_STOP";
+    
+    String jsonString;
+    serializeJson(doc, jsonString);
+    http.POST(jsonString);
+    http.end();
+  }
+}
+
+void sendHallNotification() {
+  if (WiFi.status() == WL_CONNECTED) {
+    HTTPClient http;
+    http.begin("http://192.168.4.1/api/hall");
+    http.addHeader("Content-Type", "application/json");
+    
+    StaticJsonDocument<300> doc;
+    doc["event"] = "hall";
+    doc["count"] = hallCount;
+    doc["traveled"] = distanceTraveled;
+    doc["time"] = millis();
+    
+    String jsonString;
+    serializeJson(doc, jsonString);
+    http.POST(jsonString);
+    http.end();
+  }
+}
+
+void sendRFCodeNotification(unsigned long code) {
+  if (WiFi.status() == WL_CONNECTED) {
+    HTTPClient http;
+    http.begin("http://192.168.4.1/api/rf");
+    http.addHeader("Content-Type", "application/json");
+    
+    StaticJsonDocument<200> doc;
+    doc["event"] = "rf_code";
+    doc["code"] = code;
+    doc["time"] = millis();
+    
+    String jsonString;
+    serializeJson(doc, jsonString);
+    http.POST(jsonString);
+    http.end();
+  }
+}
+
+// ==================== ВЕБ-ИНТЕРФЕЙС ====================
+void handleRoot() {
+  String html = "<!DOCTYPE html><html><head>";
+  html += "<meta charset='UTF-8'>";
+  html += "<meta name='viewport' content='width=device-width, initial-scale=1'>";
+  html += "<title>🤖 Робот-канатоходец</title>";
+  html += "<style>";
+  html += "body { font-family: Arial; margin: 20px; background: #f0f0f0; }";
+  html += ".container { max-width: 900px; margin: auto; background: white; padding: 20px; border-radius: 10px; }";
+  html += ".dashboard { display: grid; grid-template-columns: repeat(auto-fit, minmax(250px, 1fr)); gap: 20px; }";
+  html += ".card { background: #f8f9fa; padding: 15px; border-radius: 8px; margin-bottom: 15px; }";
+  html += ".status-card { background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); color: white; }";
+  html += ".sensor-card { background: linear-gradient(135deg, #f093fb 0%, #f5576c 100%); color: white; }";
+  html += ".control-card { background: linear-gradient(135deg, #4facfe 0%, #00f2fe 100%); color: white; }";
+  html += ".history-card { background: linear-gradient(135deg, #43e97b 0%, #38f9d7 100%); color: white; }";
+  html += "button { padding: 10px 15px; margin: 5px; border: none; border-radius: 5px; cursor: pointer; font-weight: bold; }";
+  html += ".btn-success { background: #28a745; color: white; }";
+  html += ".btn-danger { background: #dc3545; color: white; }";
+  html += ".btn-warning { background: #ffc107; color: black; }";
+  html += ".btn-info { background: #17a2b8; color: white; }";
+  html += ".value { font-size: 24px; font-weight: bold; margin: 10px 0; }";
+  html += ".history-item { background: rgba(255,255,255,0.2); padding: 8px; margin: 5px 0; border-radius: 4px; }";
+  html += "</style>";
+  html += "</head><body>";
+  html += "<div class='container'>";
+  html += "<h1>🤖 Робот-канатоходец - Полная панель управления</h1>";
+  
+  html += "<div class='dashboard'>";
+  
+  // Карточка статуса
+  html += "<div class='card status-card'>";
+  html += "<h2>📊 Статус системы</h2>";
+  String stateText = "";
+  switch(currentState) {
+    case READY: stateText = "ГОТОВ"; break;
+    case MOVING_TO_B: stateText = "→ К ТОЧКЕ B"; break;
+    case WAITING_AT_B: stateText = "⏳ В ТОЧКЕ B"; break;
+    case MOVING_TO_A: stateText = "← К ТОЧКЕ A"; break;
+    case EMERGENCY_STOP: stateText = "⛔ АВАРИЯ"; break;
+    case BROKEN: stateText = "⚠️ НЕИСПРАВНОСТЬ"; break;
+    case CHARGING: stateText = "⚡ ЗАРЯДКА"; break;
+    case MANUAL_CONTROL: stateText = "🎮 РУЧНОЕ"; break;
+    default: stateText = "ЗАГРУЗКА";
+  }
+  html += "<div class='value'>" + stateText + "</div>";
+  html += "<div>Пройдено: " + String(distanceTraveled, 2) + " м</div>";
+  html += "<div>До препятствия: " + String(currentDistance, 1) + " см</div>";
+  html += "<div>Скорость: " + String(motorSpeed) + "/255</div>";
+  html += "<div>Датчик холла: " + String(hallCount) + " сраб.</div>";
+  html += "</div>";
+  
+  // Карточка датчиков
+  html += "<div class='card sensor-card'>";
+  html += "<h2>📡 Датчики</h2>";
+  html += "<div>Ток двигателя: " + String(analogRead(CURRENT_SENSOR_PIN)) + "</div>";
+  html += "<div>Напряжение АКБ: " + String(analogRead(VOLTAGE_SENSOR_PIN)) + "</div>";
+  html += "<div>Зарядка: " + String(isCharging ? "ДА" : "НЕТ") + "</div>";
+  html += "<div>Драйвер: " + String(digitalRead(MOTOR_STBY_PIN) ? "ВКЛ" : "ВЫКЛ") + "</div>";
+  html += "<div>Реле: " + String(digitalRead(RELAY_PIN) ? "АКТИВ" : "НОРМА") + "</div>";
+  html += "</div>";
+  
+  // Карточка управления
+  html += "<div class='card control-card'>";
+  html += "<h2>🎮 Управление</h2>";
+  html += "<button class='btn-success' onclick=\"sendCmd('start')\" " + 
+          String(currentState != READY ? "disabled" : "") + ">▶️ Старт</button>";
+  html += "<button class='btn-danger' onclick=\"sendCmd('stop')\">⛔ Стоп</button>";
+  html += "<button class='btn-warning' onclick=\"sendCmd('reset')\" " + 
+          String(currentState != EMERGENCY_STOP ? "disabled" : "") + ">🔄 Сброс</button>";
+  html += "<button class='btn-info' onclick=\"sendCmd('manual')\">🎮 Ручной режим</button>";
+  html += "<br><br>";
+  html += "<div>Скорость: <input type='range' min='50' max='255' value='" + 
+          String(motorSpeed) + "' onchange=\"sendCmd('speed_'+this.value)\"></div>";
+  html += "<div>Последний RF код: " + String(lastRFCode) + "</div>";
+  html += "</div>";
+  
+  // Карточка истории
+  html += "<div class='card history-card'>";
+  html += "<h2>📈 История событий</h2>";
+  html += "<h3>Удары:</h3>";
+  for (int i = 9; i >= 0; i--) {
+    if (shockHistory[i] != "") {
+      html += "<div class='history-item'>" + shockHistory[i] + "</div>";
+    }
+  }
+  html += "<h3>Магниты (холл):</h3>";
+  for (int i = 9; i >= 0; i--) {
+    if (hallHistory[i] != "") {
+      html += "<div class='history-item'>" + hallHistory[i] + "</div>";
+    }
+  }
+  html += "</div>";
+  
+  html += "</div>"; // Закрываем dashboard
+  
+  // JavaScript для управления
+  html += "<script>";
+  html += "function sendCmd(cmd) {";
+  html += "  fetch('/command?cmd=' + cmd)";
+  html += "    .then(() => setTimeout(() => location.reload(), 500));";
+  html += "}";
+  html += "setInterval(() => {";
+  html += "  fetch('/status')";
+  html += "    .then(r => r.json())";
+  html += "    .then(data => {";
+  html += "      if(data.needRefresh) location.reload();";
+  html += "    });";
+  html += "}, 2000);";
+  html += "</script>";
+  
+  html += "</div></body></html>";
+  
+  server.send(200, "text/html", html);
+}
+
+void handleCommand() {
+  if (server.hasArg("cmd")) {
+    String command = server.arg("cmd");
+    
+    if (command == "start" && currentState == READY) {
+      currentState = MOVING_TO_B;
+    } 
+    else if (command == "stop") {
+      emergencyStop();
+    }
+    else if (command == "reset" && currentState == EMERGENCY_STOP) {
+      currentState = READY;
+      isBroken = false;
+      digitalWrite(RELAY_PIN, LOW);
+      digitalWrite(VIBRATION_PIN, LOW);
+    }
+    else if (command == "manual") {
+      currentState = MANUAL_CONTROL;
+    }
+    else if (command.startsWith("speed_")) {
+      int speed = command.substring(6).toInt();
+      setMotorSpeed(speed);
+    }
+  }
+  server.send(200, "text/plain", "OK");
+}
+
+void handleStatus() {
+  StaticJsonDocument<200> doc;
+  doc["state"] = (int)currentState;
+  doc["distance"] = distanceTraveled;
+  doc["obstacle"] = currentDistance;
+  doc["speed"] = motorSpeed;
+  doc["hall"] = hallCount;
+  doc["needRefresh"] = (currentState == EMERGENCY_STOP || currentState == BROKEN);
+  
+  String jsonString;
+  serializeJson(doc, jsonString);
+  server.send(200, "application/json", jsonString);
+}
+
+// ==================== НАСТРОЙКА WIFI ====================
+void setupWiFi() {
+  Serial.println("Настройка WiFi...");
+  
+  WiFi.softAP(ssid, password);
+  IPAddress IP = WiFi.softAPIP();
+  Serial.print("AP IP: ");
+  Serial.println(IP);
+  
+  server.on("/", handleRoot);
+  server.on("/command", handleCommand);
+  server.on("/status", handleStatus);
+  server.on("/api/shock", HTTP_POST, []() {
+    server.send(200, "application/json", "{\"status\":\"received\"}");
+  });
+  server.on("/api/hall", HTTP_POST, []() {
+    server.send(200, "application/json", "{\"status\":\"received\"}");
+  });
+  
+  server.begin();
+  Serial.println("HTTP сервер запущен");
+}
+
+// ==================== SETUP ====================
+void setup() {
+  Serial.begin(115200);
+  Serial.println("\n=== ИНИЦИАЛИЗАЦИЯ СИСТЕМЫ ===");
+  
+  // Настройка пинов
+  pinMode(MOTOR_PWM_PIN, OUTPUT);
+  pinMode(MOTOR_IN1_PIN, OUTPUT);
+  pinMode(MOTOR_IN2_PIN, OUTPUT);
+  pinMode(MOTOR_STBY_PIN, OUTPUT);
+  pinMode(RELAY_PIN, OUTPUT);
+  pinMode(VIBRATION_PIN, OUTPUT);
+  pinMode(SENSOR_A, INPUT_PULLUP);
+  pinMode(SENSOR_B, INPUT_PULLUP);
+  pinMode(SHOCK_SENSOR_PIN, INPUT_PULLUP);
+  pinMode(ULTRASONIC_TRIG, OUTPUT);
+  pinMode(ULTRASONIC_ECHO, INPUT);
+  pinMode(ENCODER_INTERRUPT, INPUT_PULLUP);
+  pinMode(HALL_SENSOR_PIN, INPUT_PULLUP);
+  pinMode(RF433_RX_PIN, INPUT);
+  pinMode(CURRENT_SENSOR_PIN, INPUT);
+  pinMode(VOLTAGE_SENSOR_PIN, INPUT);
+  pinMode(CHARGE_DETECT_PIN, INPUT);
+  pinMode(RGB_RED, OUTPUT);
+  pinMode(RGB_GREEN, OUTPUT);
+  pinMode(RGB_BLUE, OUTPUT);
+  
+  // Настройка прерываний
+  attachInterrupt(digitalPinToInterrupt(ENCODER_INTERRUPT), encoderInterrupt, RISING);
+  attachInterrupt(digitalPinToInterrupt(HALL_SENSOR_PIN), hallSensorInterrupt, FALLING);
+  
+  // Инициализация ШИМ
+  setupMotorPWM();
+  setupRGBPWM();
+  
+  // Инициализация RF433
+  setupRF433();
+  
+  // Инициализация безопасности
+  digitalWrite(RELAY_PIN, LOW);
+  digitalWrite(VIBRATION_PIN, LOW);
+  digitalWrite(MOTOR_STBY_PIN, LOW);
+  
+  // Запуск WiFi
+  setupWiFi();
+  
+  // Процесс запуска
+  currentState = STARTUP;
+  Serial.println("Запуск системы...");
+  
+  // Тестовая последовательность
+  for (int i = 0; i < 3; i++) {
+    setRGBColor(255, 0, 0); delay(200);
+    setRGBColor(0, 255, 0); delay(200);
+    setRGBColor(0, 0, 255); delay(200);
+    setRGBColor(0, 0, 0); delay(200);
+  }
+  
+  // Короткий тест двигателя
+  digitalWrite(MOTOR_STBY_PIN, HIGH);
+  motorForward(100); delay(300);
+  motorBackward(100); delay(300);
+  motorStop();
+  
+  // Готовность
+  currentState = READY;
+  setRGBColor(0, 255, 0);
+  
+  Serial.println("=== СИСТЕМА ГОТОВА ===");
+  Serial.println("1. Подключитесь к WiFi: RobotWiFi");
+  Serial.println("2. Пароль: 12345678");
+  Serial.println("3. Откройте в браузере: http://" + WiFi.softAPIP().toString());
+  Serial.println("4. Используйте RF пульт для управления");
+}
+
+// ==================== LOOP ====================
+void loop() {
+  // Обслуживание веб-сервера
+  server.handleClient();
+  
+  // Проверка зарядки
+  isCharging = digitalRead(CHARGE_DETECT_PIN);
+  
+  // Измерение расстояния HC-SR04
+  if (millis() - lastUltrasonicPing > ultrasonicInterval) {
+    currentDistance = measureDistance();
+    lastUltrasonicPing = millis();
+  }
+  
+  // Обновление пройденного расстояния
+  if (millis() - lastDistanceUpdate > distanceUpdateInterval) {
+    updateTraveledDistance();
+    lastDistanceUpdate = millis();
+  }
+  
+  // Проверка датчиков
+  handleShockDetection();
+  handleHallSensor();
+  
+  // Обработка RF433 команд
+  handleRF433();
+  
+  // Управление состояниями робота
+  switch (currentState) {
+    case STARTUP:
+      blinkColor(0, 0, 255, 300);
+      break;
+      
+    case CHARGING:
+      blinkColor(0, 255, 255, 1000);
+      break;
+      
+    case READY:
+      setRGBColor(0, 255, 0);
+      break;
+      
+    case MOVING_TO_B:
+      setRGBColor(255, 255, 0);
+      moveToB();
+      break;
+      
+    case WAITING_AT_B:
+      setRGBColor(255, 165, 0);
+      static unsigned long waitStart = 0;
+      if (waitStart == 0) waitStart = millis();
+      
+      if (millis() - waitStart > 5000) {
+        currentState = MOVING_TO_A;
+        waitStart = 0;
+      }
+      break;
+      
+    case MOVING_TO_A:
+      setRGBColor(255, 255, 0);
+      moveToA();
+      break;
+      
+    case EMERGENCY_STOP:
+      blinkColor(255, 0, 0, 200);
+      digitalWrite(VIBRATION_PIN, HIGH);
+      break;
+      
+    case BROKEN:
+      blinkColor(255, 0, 255, 500);
+      break;
+      
+    case MANUAL_CONTROL:
+      setRGBColor(0, 255, 255);  // Голубой для ручного режима
+      // Двигатель управляется через RF433
+      break;
+  }
+  
+  // Проверка состояния системы
+  checkSystemHealth();
+  
+  // Переход в режим зарядки
+  if (isCharging && currentState != EMERGENCY_STOP && currentState != BROKEN) {
+    motorStop();
+    currentState = CHARGING;
+  }
+  
+  delay(10);
+}
